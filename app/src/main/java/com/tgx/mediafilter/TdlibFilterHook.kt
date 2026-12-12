@@ -65,9 +65,20 @@ object TdlibFilterHook {
         val origHandler = param.args.getOrNull(1) ?: return
         val origExceptionHandler = if (param.args.size >= 3) param.args[2] else null
 
-        val controller = ControllerBridge.resolveControllerFromHandler(origHandler, cl) ?: return
-        val ctx = appContextProvider?.invoke()
-        val session = ControllerBridge.getOrCreateSession(controller, ctx) ?: return
+        val controller = ControllerBridge.resolveControllerFromHandler(origHandler, cl)
+        if (controller == null) {
+            XposedBridge.log(
+                "${TdApiCompat.TAG} SearchChatMessages ctrl=null handler=${origHandler.javaClass.name} " +
+                    "chat=${info.chatId} from=${info.fromMessageId} filter=${info.filter?.javaClass?.simpleName}"
+            )
+            return
+        }
+        val ctx = appContextProvider?.invoke() ?: ControllerBridge.extractContextFromController(controller)
+        val session = ControllerBridge.getOrCreateSession(controller, ctx)
+        if (session == null) {
+            XposedBridge.log("${TdApiCompat.TAG} SearchChatMessages session=null ctrl=${controller.javaClass.name}")
+            return
+        }
 
         // Save initial (offset == 0) request as reload anchor
         if (info.fromMessageId == 0L) {
@@ -91,6 +102,12 @@ object TdlibFilterHook {
         val effectiveType = state.effectiveMediaType(isDedicatedVideo)
         val needsServerFilterRewrite = !isDedicatedVideo && effectiveType != MediaType.ALL
         val needsDurationFilter = state.needsClientDurationFilter(isDedicatedVideo)
+
+        XposedBridge.log(
+            "${TdApiCompat.TAG} SearchChatMessages ctrl=${System.identityHashCode(controller)} " +
+                "chat=${info.chatId} from=${info.fromMessageId} limit=${info.limit} " +
+                "origFilter=${info.filter?.javaClass?.simpleName} state=$state dedVideo=$isDedicatedVideo"
+        )
 
         // Fast path: default "All media" without duration threshold -> pass through,
         // while passively capturing dataField on initial load if not yet known
@@ -161,44 +178,55 @@ object TdlibFilterHook {
     }
 
     fun sendAnchorReload(session: ControllerSession, anchor: ReloadAnchor) {
-        val state = session.filterState
-        val isDedicatedVideo = session.isDedicatedVideoTab
-        val effectiveType = state.effectiveMediaType(isDedicatedVideo)
-        val needsDurationFilter = state.needsClientDurationFilter(isDedicatedVideo)
+        try {
+            val state = session.filterState
+            val isDedicatedVideo = session.isDedicatedVideoTab
+            val effectiveType = state.effectiveMediaType(isDedicatedVideo)
+            val needsDurationFilter = state.needsClientDurationFilter(isDedicatedVideo)
 
-        val startOffset = session.resumeOffsetOverride ?: 0L
-        session.resumeOffsetOverride = null
+            val startOffset = session.resumeOffsetOverride ?: 0L
+            session.resumeOffsetOverride = null
 
-        val controller = session.controllerRef.get() ?: return
-        val newFilter = if (isDedicatedVideo) null else TdApiCompat.createFilterObject(effectiveType)
+            val controller = session.controllerRef.get() ?: return
+            val newFilter = if (isDedicatedVideo) null else TdApiCompat.createFilterObject(effectiveType)
 
-        if (!needsDurationFilter) {
-            val rewritten = TdApiCompat.cloneSearchChatMessages(
-                anchor.originalQuery,
-                newFromMessageId = startOffset,
-                newFilter = newFilter
+            XposedBridge.log(
+                "${TdApiCompat.TAG} sendAnchorReload ctrl=${System.identityHashCode(controller)} " +
+                    "effectiveType=$effectiveType minDur=${state.minVideoDurationSec} " +
+                    "startOffset=$startOffset needsDur=$needsDurationFilter"
             )
-            val gen = session.generation
-            val handlerInterface = anchor.sendMethod.parameterTypes[1]
-            val proxyHandler = TdApiCompat.wrapResultHandler(handlerInterface) { resultObj ->
-                if (gen != session.generation) return@wrapResultHandler
-                deliverResultWithDataFieldDetection(controller, anchor.originalHandler, resultObj)
+
+            if (!needsDurationFilter) {
+                val rewritten = TdApiCompat.cloneSearchChatMessages(
+                    anchor.originalQuery,
+                    newFromMessageId = startOffset,
+                    newFilter = newFilter
+                )
+                val gen = session.generation
+                val handlerInterface = anchor.sendMethod.parameterTypes[1]
+                val proxyHandler = TdApiCompat.wrapResultHandler(handlerInterface) { resultObj ->
+                    if (gen != session.generation) return@wrapResultHandler
+                    deliverResultWithDataFieldDetection(controller, anchor.originalHandler, resultObj)
+                }
+                sendRaw(anchor.client, anchor.sendMethod, rewritten, proxyHandler, anchor.originalExceptionHandler)
+            } else {
+                val info = TdApiCompat.readSearchQuery(anchor.originalQuery)
+                startFilteredScan(
+                    session = session,
+                    controller = controller,
+                    client = anchor.client,
+                    sendMethod = anchor.sendMethod,
+                    baseQuery = anchor.originalQuery,
+                    origHandler = anchor.originalHandler,
+                    origExceptionHandler = anchor.originalExceptionHandler,
+                    effectiveType = effectiveType,
+                    startOffset = startOffset,
+                    origLimit = info.limit
+                )
             }
-            sendRaw(anchor.client, anchor.sendMethod, rewritten, proxyHandler, anchor.originalExceptionHandler)
-        } else {
-            val info = TdApiCompat.readSearchQuery(anchor.originalQuery)
-            startFilteredScan(
-                session = session,
-                controller = controller,
-                client = anchor.client,
-                sendMethod = anchor.sendMethod,
-                baseQuery = anchor.originalQuery,
-                origHandler = anchor.originalHandler,
-                origExceptionHandler = anchor.originalExceptionHandler,
-                effectiveType = effectiveType,
-                startOffset = startOffset,
-                origLimit = info.limit
-            )
+        } catch (t: Throwable) {
+            XposedBridge.log("${TdApiCompat.TAG} sendAnchorReload error: ${t.message}")
+            XposedBridge.log(t)
         }
     }
 
@@ -222,6 +250,7 @@ object TdlibFilterHook {
         val rewrittenFilter = if (isDedicatedVideo) null else TdApiCompat.createFilterObject(effectiveType)
 
         val collected = ArrayList<Any>(targetBatchSize)
+        val sampleDurations = ArrayList<Int>(5)
         val handlerInterface = sendMethod.parameterTypes[1]
 
         session.isScanning = true
@@ -245,76 +274,100 @@ object TdlibFilterHook {
             )
 
             val pageHandler = TdApiCompat.wrapResultHandler(handlerInterface) { resultObj ->
-                if (generation != session.generation) {
-                    session.isScanning = false
-                    session.notifyStateUpdated()
-                    return@wrapResultHandler
-                }
-
-                if (resultObj == null || TdApiCompat.isError(resultObj)) {
-                    session.isScanning = false
-                    session.notifyStateUpdated()
-                    if (collected.isNotEmpty()) {
-                        val lastId = TdApiCompat.getMessageId(collected.last())
-                        session.cursorMap[lastId] = currentOffset
-                        val partial = TdApiCompat.buildMessagesResult(collected, currentOffset, lastTotalCount, sawFoundChatMessages)
-                        deliverResultWithDataFieldDetection(controller, origHandler, partial)
-                    } else {
-                        deliverResultWithDataFieldDetection(controller, origHandler, resultObj)
+                try {
+                    if (generation != session.generation) {
+                        session.isScanning = false
+                        session.notifyStateUpdated()
+                        return@wrapResultHandler
                     }
-                    return@wrapResultHandler
-                }
 
-                val page = TdApiCompat.extractMessagesPage(resultObj)
-                if (page == null) {
-                    session.isScanning = false
-                    session.notifyStateUpdated()
-                    deliverResultWithDataFieldDetection(controller, origHandler, resultObj)
-                    return@wrapResultHandler
-                }
-
-                for (msg in page.messages) {
-                    if (TdApiCompat.matchesFilter(msg, state, isDedicatedVideo)) {
-                        collected.add(msg)
-                    }
-                }
-
-                val newPages = pagesFetched + 1
-                session.scannedPages = newPages
-                session.scannedMessages += page.messages.size
-                session.matchedCount = collected.size
-                session.notifyStateUpdated()
-
-                val nextOffset = page.nextFromMessageId
-                val reachedEnd = page.messages.isEmpty() || nextOffset == 0L || nextOffset == currentOffset
-                val enoughItems = collected.size >= targetBatchSize
-                val hitMaxPages = newPages >= MAX_PAGES_PER_BATCH
-
-                if (reachedEnd || enoughItems || hitMaxPages) {
-                    session.isScanning = false
-                    if (collected.isNotEmpty()) {
-                        val lastKeptId = TdApiCompat.getMessageId(collected.last())
-                        session.cursorMap[lastKeptId] = if (reachedEnd) {
-                            ControllerBridge.END_OF_HISTORY_SENTINEL
+                    if (resultObj == null || TdApiCompat.isError(resultObj)) {
+                        XposedBridge.log("${TdApiCompat.TAG} Scan error/null at page=$pagesFetched offset=$currentOffset obj=$resultObj")
+                        session.isScanning = false
+                        session.notifyStateUpdated()
+                        if (collected.isNotEmpty()) {
+                            val lastId = TdApiCompat.getMessageId(collected.last())
+                            session.cursorMap[lastId] = currentOffset
+                            val partial = TdApiCompat.buildMessagesResult(collected, currentOffset, lastTotalCount, sawFoundChatMessages)
+                            deliverResultWithDataFieldDetection(controller, origHandler, partial)
                         } else {
-                            nextOffset
+                            deliverResultWithDataFieldDetection(controller, origHandler, resultObj)
                         }
-                        session.resumeFromMessageId = 0L
-                    } else {
-                        session.resumeFromMessageId = if (reachedEnd) 0L else nextOffset
+                        return@wrapResultHandler
                     }
+
+                    val page = TdApiCompat.extractMessagesPage(resultObj)
+                    if (page == null) {
+                        XposedBridge.log("${TdApiCompat.TAG} Scan unexpected object=${resultObj.javaClass.simpleName}")
+                        session.isScanning = false
+                        session.notifyStateUpdated()
+                        deliverResultWithDataFieldDetection(controller, origHandler, resultObj)
+                        return@wrapResultHandler
+                    }
+
+                    for (msg in page.messages) {
+                        if (sampleDurations.size < 5) {
+                            TdApiCompat.getVideoDurationOrNull(msg)?.let { sampleDurations.add(it) }
+                        }
+                        if (TdApiCompat.matchesFilter(msg, state, isDedicatedVideo)) {
+                            collected.add(msg)
+                        }
+                    }
+
+                    val newPages = pagesFetched + 1
+                    session.scannedPages = newPages
+                    session.scannedMessages += page.messages.size
+                    session.matchedCount = collected.size
                     session.notifyStateUpdated()
 
-                    val finalNextOffset = if (reachedEnd) 0L else nextOffset
-                    val synthesized = TdApiCompat.buildMessagesResult(
-                        messages = collected,
-                        nextFromMessageId = finalNextOffset,
-                        totalCount = page.totalCount,
-                        asFoundChatMessages = page.isFoundChatMessages
-                    )
-                    deliverResultWithDataFieldDetection(controller, origHandler, synthesized)
-                } else {
-                    fetchNextPage(nextOffset, newPages, page.totalCount, page.isFoundChatMessages)
+                    val nextOffset = page.nextFromMessageId
+                    // FoundChatMessages may legitimately return 0 messages with non-zero nextFromMessageId
+                    // when local cache chunk has no matches; keep scanning while nextFromMessageId advances.
+                    val reachedEnd = if (page.isFoundChatMessages) {
+                        nextOffset == 0L || nextOffset == currentOffset
+                    } else {
+                        page.messages.isEmpty() || nextOffset == 0L || nextOffset == currentOffset
+                    }
+                    val enoughItems = collected.size >= targetBatchSize
+                    val hitMaxPages = newPages >= MAX_PAGES_PER_BATCH
+
+                    if (reachedEnd || enoughItems || hitMaxPages) {
+                        session.isScanning = false
+                        if (collected.isNotEmpty()) {
+                            val lastKeptId = TdApiCompat.getMessageId(collected.last())
+                            session.cursorMap[lastKeptId] = if (reachedEnd) {
+                                ControllerBridge.END_OF_HISTORY_SENTINEL
+                            } else {
+                                nextOffset
+                            }
+                            session.resumeFromMessageId = 0L
+                        } else {
+                            session.resumeFromMessageId = if (reachedEnd) 0L else nextOffset
+                        }
+                        session.notifyStateUpdated()
+
+                        XposedBridge.log(
+                            "${TdApiCompat.TAG} Scan done ctrl=${System.identityHashCode(controller)} " +
+                                "pages=$newPages scanned=${session.scannedMessages} matched=${collected.size} " +
+                                "samples=$sampleDurations next=$nextOffset reachedEnd=$reachedEnd"
+                        )
+
+                        val finalNextOffset = if (reachedEnd) 0L else nextOffset
+                        val synthesized = TdApiCompat.buildMessagesResult(
+                            messages = collected,
+                            nextFromMessageId = finalNextOffset,
+                            totalCount = page.totalCount,
+                            asFoundChatMessages = page.isFoundChatMessages
+                        )
+                        deliverResultWithDataFieldDetection(controller, origHandler, synthesized)
+                    } else {
+                        fetchNextPage(nextOffset, newPages, page.totalCount, page.isFoundChatMessages)
+                    }
+                } catch (t: Throwable) {
+                    session.isScanning = false
+                    session.notifyStateUpdated()
+                    XposedBridge.log("${TdApiCompat.TAG} Scan callback exception: ${t.message}")
+                    XposedBridge.log(t)
                 }
             }
 
@@ -329,10 +382,15 @@ object TdlibFilterHook {
         origHandler: Any,
         resultObj: Any?
     ) {
-        val nullListFields = ControllerBridge.snapshotNullArrayListFields(controller)
-        TdApiCompat.invokeResultHandler(origHandler, resultObj)
-        if (nullListFields.isNotEmpty()) {
-            ControllerBridge.detectDataFieldAfterUiPost(controller, nullListFields)
+        try {
+            val nullListFields = ControllerBridge.snapshotNullArrayListFields(controller)
+            TdApiCompat.invokeResultHandler(origHandler, resultObj)
+            if (nullListFields.isNotEmpty()) {
+                ControllerBridge.detectDataFieldAfterUiPost(controller, nullListFields)
+            }
+        } catch (t: Throwable) {
+            XposedBridge.log("${TdApiCompat.TAG} deliverResult error: ${t.message}")
+            XposedBridge.log(t)
         }
     }
 

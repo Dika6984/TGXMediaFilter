@@ -185,7 +185,8 @@ object TdApiCompat {
         newLimit: Int? = null,
         newFilter: Any? = null
     ): Any {
-        val copy = searchChatMessagesClass.getDeclaredConstructor().newInstance()
+        val ctor = searchChatMessagesClass.getDeclaredConstructor().apply { isAccessible = true }
+        val copy = ctor.newInstance()
         for (f in scmAllFields) {
             f.set(copy, f.get(orig))
         }
@@ -244,13 +245,13 @@ object TdApiCompat {
             ReflectArray.set(typedArray, i, messages[i])
         }
         return if (asFoundChatMessages) {
-            val res = foundChatMessagesClass.getDeclaredConstructor().newInstance()
+            val res = foundChatMessagesClass.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
             fcmTotalCountField.setInt(res, totalCount)
             fcmMessagesField.set(res, typedArray)
             fcmNextFromMessageIdField.setLong(res, nextFromMessageId)
             res
         } else {
-            val res = messagesClass.getDeclaredConstructor().newInstance()
+            val res = messagesClass.getDeclaredConstructor().apply { isAccessible = true }.newInstance()
             msgsTotalCountField.setInt(res, totalCount)
             msgsMessagesField.set(res, typedArray)
             res
@@ -259,6 +260,13 @@ object TdApiCompat {
 
     fun getMessageId(message: Any): Long {
         return msgIdField.getLong(message)
+    }
+
+    fun getVideoDurationOrNull(message: Any): Int? {
+        val content = msgContentField.get(message) ?: return null
+        if (!messageVideoClass.isInstance(content)) return null
+        val video = msgVideoField.get(content) ?: return null
+        return videoDurationField.getInt(video)
     }
 
     fun matchesFilter(message: Any, state: FilterState, isDedicatedVideoTab: Boolean): Boolean {
@@ -291,7 +299,12 @@ object TdApiCompat {
         ) { proxy, method, args ->
             if (method.name == methodName) {
                 val obj = args?.firstOrNull()
-                onResult(obj)
+                try {
+                    onResult(obj)
+                } catch (t: Throwable) {
+                    XposedBridge.log("$TAG ResultHandler callback error: ${t.message}")
+                    XposedBridge.log(t)
+                }
                 null
             } else {
                 when (method.name) {
@@ -306,9 +319,15 @@ object TdApiCompat {
 
     fun invokeResultHandler(handler: Any, resultObj: Any?) {
         val clazz = handler.javaClass
-        val method = clazz.methods.firstOrNull { m ->
+        val candidates = clazz.methods.asSequence() +
+            clazz.declaredMethods.asSequence() +
+            clazz.interfaces.asSequence().flatMap { it.methods.asSequence() }
+        val method = candidates.firstOrNull { m ->
             m.parameterTypes.size == 1 && m.parameterTypes[0] == objectClass
-        } ?: return
+        } ?: run {
+            XposedBridge.log("$TAG invokeResultHandler: no matching method on ${clazz.name}")
+            return
+        }
         method.isAccessible = true
         method.invoke(handler, resultObj)
     }

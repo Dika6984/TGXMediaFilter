@@ -570,6 +570,8 @@ object MediaFilterUiHook {
                 setOnClickListener {
                     minInput.setText((sec / 60).toString())
                     secInput.setText((sec % 60).toString())
+                    minInput.clearFocus()
+                    secInput.clearFocus()
                 }
             }
             val lp = LinearLayout.LayoutParams(
@@ -635,8 +637,13 @@ object MediaFilterUiHook {
                     FilterPrefs.saveDefaultFilter(dialogCtx, newState, isDedicatedVideo)
                 }
                 session.notifyStateUpdated()
-                if (!ControllerBridge.triggerReload(session, continueDeepScan = false)) {
-                    Toast.makeText(dialogCtx, "已保存筛选条件，请下拉或切换标签刷新", Toast.LENGTH_SHORT).show()
+                val reloaded = ControllerBridge.triggerReload(session, continueDeepScan = false)
+                XposedBridge.log(
+                    "${TdApiCompat.TAG} Dialog Apply state=$newState remember=${rememberBox.isChecked} " +
+                        "dedVideo=$isDedicatedVideo reloaded=$reloaded"
+                )
+                if (!reloaded) {
+                    Toast.makeText(dialogCtx, "未找到刷新锚点，请下拉或重进该页面", Toast.LENGTH_SHORT).show()
                 }
             }
             .setNeutralButton("重置") { _, _ ->
@@ -647,7 +654,8 @@ object MediaFilterUiHook {
                 session.filterState = resetState
                 FilterPrefs.setRememberEnabled(dialogCtx, false)
                 session.notifyStateUpdated()
-                ControllerBridge.triggerReload(session, continueDeepScan = false)
+                val reloaded = ControllerBridge.triggerReload(session, continueDeepScan = false)
+                XposedBridge.log("${TdApiCompat.TAG} Dialog Reset dedVideo=$isDedicatedVideo reloaded=$reloaded")
             }
 
         if (session.resumeFromMessageId != 0L && session.matchedCount == 0) {

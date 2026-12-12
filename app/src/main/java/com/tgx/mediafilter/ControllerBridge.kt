@@ -255,6 +255,20 @@ object ControllerBridge {
         return null
     }
 
+    fun extractContextFromController(controller: Any): android.content.Context? {
+        val rvClass = mediaRecyclerViewClass ?: return null
+        for (field in getAllDeclaredFields(controller.javaClass)) {
+            if (rvClass.isAssignableFrom(field.type)) {
+                val rv = runCatching {
+                    field.isAccessible = true
+                    field.get(controller) as? View
+                }.getOrNull()
+                if (rv != null) return rv.context?.applicationContext
+            }
+        }
+        return null
+    }
+
     fun hasKnownDataField(controller: Any): Boolean {
         return dataFieldByClass.containsKey(controller.javaClass)
     }
@@ -264,7 +278,7 @@ object ControllerBridge {
         val result = ArrayList<Field>()
         for (field in getAllDeclaredFields(controller.javaClass)) {
             if (Modifier.isStatic(field.modifiers)) continue
-            if (field.type == ArrayList::class.java) {
+            if (List::class.java.isAssignableFrom(field.type)) {
                 val value = runCatching {
                     field.isAccessible = true
                     field.get(controller)
@@ -287,13 +301,17 @@ object ControllerBridge {
                     field.isAccessible = true
                     field.get(controller)
                 }.getOrNull()
-                if (value is ArrayList<*>) {
+                if (value is List<*>) {
                     dataFieldByClass[controller.javaClass] = field
+                    XposedBridge.log(
+                        "${TdApiCompat.TAG} Detected dataField=${field.declaringClass.simpleName}.${field.name} " +
+                            "size=${value.size} on ${controller.javaClass.simpleName}"
+                    )
                     return
                 }
             }
-            if (attempt < 3) {
-                mainHandler.postDelayed({ check(attempt + 1) }, 40L)
+            if (attempt < 10) {
+                mainHandler.postDelayed({ check(attempt + 1) }, 60L)
             }
         }
         mainHandler.post { check(0) }
@@ -302,18 +320,21 @@ object ControllerBridge {
     private fun resolveDataFieldFallback(controller: Any): Field? {
         dataFieldByClass[controller.javaClass]?.let { return it }
         for (field in getAllDeclaredFields(controller.javaClass)) {
-            if (Modifier.isStatic(field.modifiers) || field.type != ArrayList::class.java) continue
+            if (Modifier.isStatic(field.modifiers) || !List::class.java.isAssignableFrom(field.type)) continue
             val list = runCatching {
                 field.isAccessible = true
-                field.get(controller) as? ArrayList<*>
+                field.get(controller) as? List<*>
             }.getOrNull() ?: continue
             val first = list.firstOrNull() ?: continue
-            // MediaItem holds a TdApi.Message field; ListItem (reuse) does not.
-            val holdsMessage = getAllDeclaredFields(first.javaClass).any { f ->
-                TdApiCompat.messageClass.isAssignableFrom(f.type)
+            val holdsTdApi = getAllDeclaredFields(first.javaClass).any { f ->
+                f.type.name.startsWith("org.drinkless.tdlib.TdApi$")
             }
-            if (holdsMessage) {
+            if (holdsTdApi) {
                 dataFieldByClass[controller.javaClass] = field
+                XposedBridge.log(
+                    "${TdApiCompat.TAG} Fallback dataField=${field.declaringClass.simpleName}.${field.name} " +
+                        "elem=${first.javaClass.simpleName}"
+                )
                 return field
             }
         }
@@ -321,34 +342,55 @@ object ControllerBridge {
     }
 
     fun triggerReload(session: ControllerSession, continueDeepScan: Boolean = false): Boolean {
-        val controller = session.controllerRef.get() ?: return false
-        val anchor = session.lastAnchor ?: return false
-
-        session.generation++
-        session.cursorMap.clear()
-        if (continueDeepScan && session.resumeFromMessageId != 0L) {
-            session.resumeOffsetOverride = session.resumeFromMessageId
-            session.resumeFromMessageId = 0L
-        } else {
-            session.resumeOffsetOverride = null
-            session.resumeFromMessageId = 0L
+        val controller = session.controllerRef.get()
+        val anchor = session.lastAnchor
+        val ctrlId = controller?.let { System.identityHashCode(it) } ?: 0
+        if (controller == null || anchor == null) {
+            XposedBridge.log("${TdApiCompat.TAG} triggerReload aborted ctrl=$ctrlId hasCtrl=${controller != null} hasAnchor=${anchor != null}")
+            return false
         }
-        session.scannedPages = 0
-        session.scannedMessages = 0
-        session.matchedCount = 0
 
-        // Reset `SharedBaseController.data = null` so:
-        // 1) getCurrentOffset(0) returns 0L (matching anchor's offset=0 in processData)
-        // 2) target == null inside addItems() forces buildCells() even when 0 items match
-        val dataField = resolveDataFieldFallback(controller)
-        if (dataField != null) {
-            runCatching {
-                dataField.isAccessible = true
-                dataField.set(controller, null)
+        fun runOnMain() {
+            session.generation++
+            session.cursorMap.clear()
+            if (continueDeepScan && session.resumeFromMessageId != 0L) {
+                session.resumeOffsetOverride = session.resumeFromMessageId
+                session.resumeFromMessageId = 0L
+            } else {
+                session.resumeOffsetOverride = null
+                session.resumeFromMessageId = 0L
             }
+            session.scannedPages = 0
+            session.scannedMessages = 0
+            session.matchedCount = 0
+
+            // Reset `SharedBaseController.data = null` on main thread so:
+            // 1) getCurrentOffset(0) returns 0L (matching anchor's offset=0 in processData)
+            // 2) target == null inside addItems() forces buildCells() even when 0 items match
+            val dataField = resolveDataFieldFallback(controller)
+            var prevSize = -1
+            if (dataField != null) {
+                runCatching {
+                    dataField.isAccessible = true
+                    prevSize = (dataField.get(controller) as? List<*>)?.size ?: -1
+                    dataField.set(controller, null)
+                }.onFailure {
+                    XposedBridge.log("${TdApiCompat.TAG} clear dataField error: ${it.message}")
+                }
+            }
+            XposedBridge.log(
+                "${TdApiCompat.TAG} triggerReload ctrl=$ctrlId gen=${session.generation} " +
+                    "dataField=${dataField?.name ?: "null"} prevSize=$prevSize " +
+                    "state=${session.filterState} continue=$continueDeepScan"
+            )
+            TdlibFilterHook.sendAnchorReload(session, anchor)
         }
 
-        TdlibFilterHook.sendAnchorReload(session, anchor)
+        if (Looper.myLooper() == Looper.getMainLooper()) {
+            runOnMain()
+        } else {
+            mainHandler.post { runOnMain() }
+        }
         return true
     }
 

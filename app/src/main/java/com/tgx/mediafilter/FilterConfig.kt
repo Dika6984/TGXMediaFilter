@@ -1,6 +1,7 @@
 package com.tgx.mediafilter
 
 import android.content.Context
+import de.robv.android.xposed.XposedBridge
 
 enum class MediaType(val key: String, val label: String) {
     ALL("all", "全部媒体"),
@@ -74,12 +75,18 @@ object FilterPrefs {
 
     fun setRememberEnabled(context: Context, enabled: Boolean) {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        sp.edit().putBoolean(KEY_REMEMBER, enabled).apply()
+        val editor = sp.edit().putBoolean(KEY_REMEMBER, enabled)
+        if (!enabled) {
+            editor.remove(KEY_MEDIA_TYPE).remove(KEY_MIN_DURATION)
+        }
+        val ok = editor.commit()
+        XposedBridge.log("${TdApiCompat.TAG} FilterPrefs setRemember=$enabled ok=$ok")
     }
 
     fun loadInitialFilter(context: Context, isDedicatedVideoTab: Boolean): FilterState {
         val sp = context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-        if (!sp.getBoolean(KEY_REMEMBER, false)) {
+        val remember = sp.getBoolean(KEY_REMEMBER, false)
+        if (!remember) {
             return FilterState(
                 mediaType = if (isDedicatedVideoTab) MediaType.VIDEO_ONLY else MediaType.ALL,
                 minVideoDurationSec = 0
@@ -91,7 +98,9 @@ object FilterPrefs {
             MediaType.fromKey(sp.getString(KEY_MEDIA_TYPE, MediaType.ALL.key))
         }
         val minDur = sp.getInt(KEY_MIN_DURATION, 0).coerceAtLeast(0)
-        return FilterState(type, minDur)
+        val loaded = FilterState(type, minDur)
+        XposedBridge.log("${TdApiCompat.TAG} FilterPrefs loadInitial dedVideo=$isDedicatedVideoTab -> $loaded")
+        return loaded
     }
 
     fun saveDefaultFilter(context: Context, state: FilterState, isDedicatedVideoTab: Boolean) {
@@ -100,6 +109,7 @@ object FilterPrefs {
         if (!isDedicatedVideoTab) {
             editor.putString(KEY_MEDIA_TYPE, state.mediaType.key)
         }
-        editor.apply()
+        val ok = editor.commit()
+        XposedBridge.log("${TdApiCompat.TAG} FilterPrefs saveDefault dedVideo=$isDedicatedVideoTab state=$state ok=$ok")
     }
 }
