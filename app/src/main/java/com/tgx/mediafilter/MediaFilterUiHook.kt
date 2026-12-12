@@ -14,6 +14,7 @@ import android.text.InputType
 import android.util.TypedValue
 import android.view.ContextThemeWrapper
 import android.view.Gravity
+import android.view.MotionEvent
 import android.view.View
 import android.view.ViewGroup
 import android.view.ViewTreeObserver
@@ -30,9 +31,17 @@ import de.robv.android.xposed.XC_MethodHook
 import de.robv.android.xposed.XposedBridge
 import de.robv.android.xposed.XposedHelpers
 import java.lang.ref.WeakReference
+import java.util.Collections
+import java.util.WeakHashMap
+import java.util.concurrent.ConcurrentHashMap
 
 object MediaFilterUiHook {
     private const val CAPSULE_TAG = "tgx_media_filter_capsule"
+
+    private val hookedHostClasses: MutableSet<Class<*>> =
+        Collections.newSetFromMap(ConcurrentHashMap())
+    private val capsuleTouchByHost: MutableMap<ViewGroup, Boolean> =
+        Collections.synchronizedMap(WeakHashMap())
 
     @Volatile
     var applicationContext: Context? = null
@@ -81,6 +90,7 @@ object MediaFilterUiHook {
         var hostContainerRef: WeakReference<FrameLayout>? = null
         var scrollListener: ViewTreeObserver.OnScrollChangedListener? = null
         var layoutListener: ViewTreeObserver.OnGlobalLayoutListener? = null
+        var preDrawListener: ViewTreeObserver.OnPreDrawListener? = null
         var observerRef: WeakReference<ViewTreeObserver>? = null
         var attachedSession: ControllerSession? = null
 
@@ -100,7 +110,8 @@ object MediaFilterUiHook {
 
         fun syncVisibility() {
             val capsule = capsuleRef?.get() ?: return
-            val shouldShow = isRecyclerVisibleOnScreen(rv)
+            val host = hostContainerRef?.get()
+            val shouldShow = isRecyclerVisibleOnScreen(rv) && (host == null || !isCoveredByOverlay(host))
             val targetVis = if (shouldShow) View.VISIBLE else View.GONE
             if (capsule.visibility != targetVis) {
                 capsule.visibility = targetVis
@@ -112,15 +123,18 @@ object MediaFilterUiHook {
             if (obs != null && obs.isAlive) {
                 scrollListener?.let { obs.removeOnScrollChangedListener(it) }
                 layoutListener?.let { obs.removeOnGlobalLayoutListener(it) }
+                preDrawListener?.let { obs.removeOnPreDrawListener(it) }
             }
             observerRef = null
             scrollListener = null
             layoutListener = null
+            preDrawListener = null
 
             val capsule = capsuleRef?.get()
             val container = hostContainerRef?.get()
             if (capsule != null && container != null) {
                 container.removeView(capsule)
+                capsuleTouchByHost.remove(container)
             }
             capsuleRef = null
             hostContainerRef = null
@@ -144,6 +158,8 @@ object MediaFilterUiHook {
                             hostContainerRef?.get()?.removeView(old)
                         }
 
+                        hookHostInterceptTouch(host)
+
                         val capsule = createCapsuleView(v.context).apply {
                             tag = CAPSULE_TAG
                             setOnClickListener {
@@ -156,12 +172,13 @@ object MediaFilterUiHook {
                             ViewGroup.LayoutParams.WRAP_CONTENT,
                             Gravity.BOTTOM or Gravity.END
                         ).apply {
-                            val m = dp(v.context, 16)
+                            val m = dp(v.context, 18)
                             val bottomInset = getNavigationBarInset(host)
                             setMargins(m, m, m, m + bottomInset)
                         }
 
                         host.addView(capsule, lp)
+                        capsule.bringToFront()
                         capsuleRef = WeakReference(capsule)
                         hostContainerRef = WeakReference(host)
 
@@ -176,10 +193,16 @@ object MediaFilterUiHook {
                         if (vto.isAlive) {
                             val sListener = ViewTreeObserver.OnScrollChangedListener { syncVisibility() }
                             val lListener = ViewTreeObserver.OnGlobalLayoutListener { syncVisibility() }
+                            val pListener = ViewTreeObserver.OnPreDrawListener {
+                                syncVisibility()
+                                true
+                            }
                             vto.addOnScrollChangedListener(sListener)
                             vto.addOnGlobalLayoutListener(lListener)
+                            vto.addOnPreDrawListener(pListener)
                             scrollListener = sListener
                             layoutListener = lListener
+                            preDrawListener = pListener
                             observerRef = WeakReference(vto)
                         }
                         syncVisibility()
@@ -193,6 +216,129 @@ object MediaFilterUiHook {
                 cleanup()
             }
         })
+    }
+
+    /**
+     * ProfileController.contentView overrides onInterceptTouchEvent() to intercept all touches
+     * except children that are `instanceof CircleButton`, then forwards events to the ViewPager.
+     * Hook its class so touches inside our visible capsule are never intercepted by the host.
+     */
+    private fun hookHostInterceptTouch(host: FrameLayout) {
+        var cur: Class<*>? = host.javaClass
+        var targetClass: Class<*>? = null
+        while (cur != null && cur != FrameLayout::class.java && cur != ViewGroup::class.java) {
+            val hasOverride = runCatching {
+                cur.getDeclaredMethod("onInterceptTouchEvent", MotionEvent::class.java)
+                true
+            }.getOrDefault(false)
+            if (hasOverride) {
+                targetClass = cur
+                break
+            }
+            cur = cur.superclass
+        }
+        val interceptClass = targetClass ?: return
+        if (!hookedHostClasses.add(interceptClass)) return
+
+        runCatching {
+            XposedHelpers.findAndHookMethod(
+                interceptClass,
+                "onInterceptTouchEvent",
+                MotionEvent::class.java,
+                object : XC_MethodHook() {
+                    override fun beforeHookedMethod(param: MethodHookParam) {
+                        val group = param.thisObject as? ViewGroup ?: return
+                        val ev = param.args.getOrNull(0) as? MotionEvent ?: return
+                        when (ev.actionMasked) {
+                            MotionEvent.ACTION_DOWN -> {
+                                val hit = isTouchHittingVisibleCapsule(group, ev.x, ev.y)
+                                capsuleTouchByHost[group] = hit
+                                if (hit) {
+                                    param.result = false
+                                }
+                            }
+                            MotionEvent.ACTION_MOVE -> {
+                                if (capsuleTouchByHost[group] == true) {
+                                    param.result = false
+                                }
+                            }
+                            MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
+                                if (capsuleTouchByHost.remove(group) == true) {
+                                    param.result = false
+                                }
+                            }
+                        }
+                    }
+                }
+            )
+            XposedBridge.log("${TdApiCompat.TAG} Hooked host onInterceptTouchEvent on ${interceptClass.name}")
+        }.onFailure {
+            XposedBridge.log("${TdApiCompat.TAG} hookHostInterceptTouch failed on ${interceptClass.name}: ${it.message}")
+        }
+    }
+
+    private fun isTouchHittingVisibleCapsule(group: ViewGroup, x: Float, y: Float): Boolean {
+        for (i in group.childCount - 1 downTo 0) {
+            val child = group.getChildAt(i)
+            if (child.tag == CAPSULE_TAG && child.visibility == View.VISIBLE && child.alpha > 0f) {
+                val left = child.left + child.translationX
+                val top = child.top + child.translationY
+                if (x >= left && x < left + child.measuredWidth &&
+                    y >= top && y < top + child.measuredHeight
+                ) {
+                    return true
+                }
+            }
+        }
+        return false
+    }
+
+    private fun isCoveredByOverlay(host: FrameLayout): Boolean {
+        val directParent = host.parent as? ViewGroup
+        if (directParent != null && hasCoveringLaterSibling(directParent, host)) {
+            return true
+        }
+
+        // Walk up to BaseActivity.rootView (the direct child of android.R.id.content)
+        // where PopupLayout / MediaViewController / ForceTouchView / Passcode attach as later siblings.
+        var cur: View = host
+        var parent = cur.parent
+        while (parent is ViewGroup) {
+            if (parent.id == android.R.id.content) {
+                val baseRoot = cur as? ViewGroup ?: return false
+                // Find the direct child of baseRoot on the path down to `host`
+                var branch: View = host
+                while (branch.parent is View && branch.parent !== baseRoot) {
+                    branch = branch.parent as View
+                }
+                if (branch.parent === baseRoot && hasCoveringLaterSibling(baseRoot, branch)) {
+                    return true
+                }
+                return false
+            }
+            cur = parent
+            parent = cur.parent
+        }
+        return false
+    }
+
+    private fun hasCoveringLaterSibling(parent: ViewGroup, branchChild: View): Boolean {
+        val idx = parent.indexOfChild(branchChild)
+        if (idx < 0 || parent.width <= 0 || parent.height <= 0) return false
+        val minCoverW = (parent.width * 0.5f).toInt()
+        val minCoverH = (parent.height * 0.45f).toInt()
+        for (i in idx + 1 until parent.childCount) {
+            val sib = parent.getChildAt(i)
+            if (sib.visibility == View.VISIBLE &&
+                sib.alpha > 0.05f &&
+                sib.width >= minCoverW &&
+                sib.height >= minCoverH &&
+                (sib !is ViewGroup || sib.childCount > 0)
+            ) {
+                return true
+            }
+        }
+        return false
     }
 
     private fun findNearestFrameLayoutAncestor(view: View): FrameLayout? {
@@ -227,12 +373,14 @@ object MediaFilterUiHook {
 
     private fun createCapsuleView(context: Context): TextView {
         return TextView(context).apply {
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
             typeface = Typeface.DEFAULT_BOLD
-            val ph = dp(context, 14)
-            val pv = dp(context, 9)
+            val ph = dp(context, 22)
+            val pv = dp(context, 14)
             setPadding(ph, pv, ph, pv)
-            elevation = dp(context, 6).toFloat()
+            minWidth = dp(context, 88)
+            minHeight = dp(context, 48)
+            elevation = dp(context, 4).toFloat()
             gravity = Gravity.CENTER
             isClickable = true
             isFocusable = true
@@ -257,7 +405,7 @@ object MediaFilterUiHook {
         }
         val drawable = GradientDrawable().apply {
             shape = GradientDrawable.RECTANGLE
-            cornerRadius = dp(tv.context, 20).toFloat()
+            cornerRadius = dp(tv.context, 28).toFloat()
             setColor(bgColor)
             setStroke(dp(tv.context, 1), strokeColor)
         }
