@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">TGX 媒体筛选</string>
+    <string name="xposed_description">为 Telegram X 群组/频道的 Media 页面增加图片、视频及视频最小时长筛选功能</string>
+</resources>
