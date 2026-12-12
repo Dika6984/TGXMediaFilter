@@ -53,7 +53,7 @@ object TdlibFilterHook {
         XposedBridge.log("${TdApiCompat.TAG} Hooked ${sendMethods.size} Client.send method(s)")
     }
 
-    private fun handleClientSend(param: MethodHookParam, sendMethod: Method, cl: ClassLoader) {
+    private fun handleClientSend(param: XC_MethodHook.MethodHookParam, sendMethod: Method, cl: ClassLoader) {
         val queryObj = param.args.getOrNull(0) ?: return
         if (!TdApiCompat.isSearchChatMessages(queryObj)) return
 
